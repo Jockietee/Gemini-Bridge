@@ -8,7 +8,7 @@
 | 方向 | 通道 | 默认 | 用途 |
 |---|---|---|---|
 | 出（服务 → 你的服务） | Webhook | 关闭 | 审批产生/决策、工具执行、策略变更 |
-| 入（你的服务 → 服务） | 本地控制通道 | 关闭 | 查询、批准/拒绝、改策略 |
+| 入（你的服务 → 服务） | 本地控制通道 | 关闭 | 查询、批准/拒绝、改策略（受白名单限制） |
 
 SQLite 始终是唯一真源：无论是否开启 webhook，`activity` / `approvals` 都照旧写入。
 
@@ -27,7 +27,7 @@ SQLite 始终是唯一真源：无论是否开启 webhook，`activity` / `approv
     "timeout": 5
   },
   "jsonl": { "enabled": false, "path": "hooks.jsonl" },
-  "controlSocket": { "enabled": true },
+  "controlSocket": { "enabled": true, "allowAdmin": false },
   "maxAttempts": 8
 }
 ```
@@ -76,7 +76,8 @@ Body：
     "impact": "run_command · /srv/demo",
     "expiresAt": "2026-12-05T01:12:03+00:00",
     "diff": null,
-    "command": "echo hello"
+    "command": "echo hello",
+    "session": "可展示的会话标识（会话级权限启用时存在，不含 session_token）"
   }
 }
 ```
@@ -86,10 +87,13 @@ Body：
 | kind | 触发 |
 |---|---|
 | `approval.created` | `ask` 模式生成审批（TTL 600 秒） |
-| `approval.decided` | 被批准 / 拒绝 / 过期 / 取消 / 失效 |
+| `approval.decided` | 批准（`allow_once` / `allow_similar` / `allow_all`）、拒绝、过期、取消、失效 |
 | `tool.finished` | 任意工具调用结束（含 `allow` 直接执行的） |
-| `policy.saved` | 项目权限被修改 |
+| `policy.saved` | 项目权限被修改（`allow_all` / `allow_similar` 也会先产生一条） |
 | `hook.test` | `gemini-bridge hooks test` 发出 |
+
+会话标识：会话级权限启用后，审批单会带一个可展示的会话标识。本通道按 `session / sessionId / sessionLabel`
+白名单"存在即透传"，用于区分同一项目下的并发会话；`session_token` 永不透传。
 
 ### 2.2 签名
 
@@ -107,10 +111,20 @@ X-GB-Signature = "sha256=" + hex(HMAC-SHA256(secret, raw_body_bytes))
 | 顺序 | `seq` 单调递增，按它排序/去重 |
 | 重试 | 失败后 `2^n` 秒退避，上限 300 秒，共 `maxAttempts` 次 |
 | 死信 | 超过次数标记 `delivered=-1` 并记日志，不再重试 |
-| 阻塞 | 不阻塞工具执行：独立线程 + 有界批量；队列不丢数据（SQLite 落盘） |
+| 锁 | 投递期间**不持有 SQLite 写锁**：批次先只读取出，每条投递后用自动提交写回 |
+| 阻塞 | 不阻塞工具执行：独立线程 + 有界批量；事件先落盘再发 |
 | 接收方 | 返回 2xx 视为成功；4xx/5xx/超时都会重试 |
 
 **幂等责任在接收方**：按 `seq` 建唯一键即可。
+
+### 2.4 超长事件
+
+按顺序降级，并置 `"truncated": true`：
+
+1. 原样投递（上限 256 KiB）；
+2. 清空 `log`；
+3. 清空 `diff`；
+4. 只保留 `approvalId / connectionId / source / projectId / action / status`。
 
 ---
 
@@ -121,28 +135,36 @@ X-GB-Signature = "sha256=" + hex(HMAC-SHA256(secret, raw_body_bytes))
 | 平台 | 地址 | 认证 |
 |---|---|---|
 | Linux / macOS | `<state>/control.sock` | 文件权限 `0600` + 目录 `0700` |
-| Windows | 命名管道 `\\.\pipe\gemini-bridge-<hash>` | 默认用户 ACL |
+| Windows | 命名管道 `\\.\pipe\gemini-bridge-<hash>` | 显式 DACL：**仅当前用户 SID**；并置 `PIPE_REJECT_REMOTE_CLIENTS` |
 
 **不监听网络端口**：设计上审批决策永不暴露到网络。跨机请自行通过 SSH 转发或 VPN 解决。
 
-### 3.2 协议
+**Windows 依赖**：控制通道需要 `pywin32`（Windows 安装时的既有依赖）。缺失时会抛出明确错误，
+浏览器扩展的 native host 不受影响。
+
+已验证范围（Windows 11 10.0.26300）：当前用户可正常批单；安全描述符的 DACL 只含当前用户 SID；
+`PIPE_REJECT_REMOTE_CLIENTS` 已置入 `dwPipeMode`（放 `dwOpenMode` 会得到 `ERROR_INVALID_PARAMETER`）。
+跨用户与远程连接无法在单机环境构造，属于结构性保证。
+
+### 3.2 操作白名单（默认拒绝）
+
+控制通道**不是** `native_host.dispatch` 的透明转发：只有下表操作可通过，未列出的操作（包括后续版本新增的）一律拒绝。
+
+| 层级 | 操作 | 开启方式 |
+|---|---|---|
+| 默认 | `dashboard.get` `approvals.list` `approvals.decide` `activity.list` `calls.stop` | 无需配置 |
+| 管理 | `policy.save` `projects.add` `path.reveal` | `controlSocket.allowAdmin = true` |
+| 永久拒绝 | `session.ticket` `session.mode` | 配置也不开启 |
+
+拒绝时返回 `{"ok": false, "error": {"code": "denied", ...}}`，并记录一条 warning 日志。
+
+### 3.3 协议
 
 与 `docs/PROTOCOL.md` 的 Native Messaging v1 **完全一致**：4 字节小端长度 + UTF-8 JSON。
 
 ```json
 {"v": 1, "op": "approvals.list"}
 ```
-
-支持的操作（与扩展完全相同）：
-
-| op | 作用 |
-|---|---|
-| `dashboard.get` | 服务状态、项目、连接、策略 |
-| `approvals.list` | 待审批列表 |
-| `approvals.decide` | `{"id": "...", "decision": "allow_once\|allow_similar\|allow_all\|deny\|cancel"}` |
-| `policy.save` | 修改项目权限（需要当前 `revision`） |
-| `activity.list` | 审计流水（可选 `cursor`） |
-| `calls.stop` | 停止正在运行的命令 |
 
 示例（Python，零依赖）：
 
@@ -169,7 +191,26 @@ gemini-bridge ctl approvals.decide --json '{"id":"9ebb...","decision":"allow_onc
 
 ---
 
-## 4. 排障
+## 4. 决策语义与作用范围
+
+外部工作台做按钮文案时需要区分三种批准动作：
+
+| 决策 | 语义 | 影响范围 |
+|---|---|---|
+| `allow_once` | 只放行本次调用 | 不改任何策略；审批单进入 `approved`，执行完由 worker 落终态 |
+| `allow_similar` | 放行"同类命令"（仅限不含管道/串联/重定向的简单命令） | 把该命令**首个词**追加进 `commandAllowPrefixes` |
+| `allow_all` | 放行本次审批涉及的全部权限 | 把这些权限在该策略行里置 `allow` |
+
+**范围**：`allow_similar` / `allow_all` 修改的是 **`connectionId` × `projectId` 这一行策略**，
+不是全局、不影响其他连接，也不会跨项目生效。三者在生效时都会让同项目下其他 pending 审批失效
+（`stale_approvals`），迟到的批准不会落盘。
+
+三种批准路径都会产生 `approval.decided` 事件；`allow_all` / `allow_similar` 另外还会产生一条
+`policy.saved` 事件，方便审计区分"批了一次"和"改了策略"。
+
+---
+
+## 5. 排障
 
 ```bash
 gemini-bridge hooks show     # 配置 + outbox 计数（pending/delivered/dead）
@@ -182,13 +223,15 @@ gemini-bridge hooks drain    # 立即投递，打印本次统计
 | `hooks show` 里 pending 只增不减 | 端点不可达或返回非 2xx；看服务日志里的 retry 行 |
 | dead 增长 | 端点持续失败超过 `maxAttempts`，修好后可手动重置：`UPDATE hook_outbox SET delivered=0,attempts=0,next_at=0 WHERE delivered=-1` |
 | `ctl` 报连接失败 | `controlSocket.enabled` 是否 true，且服务已重启 |
+| `ctl` 返回 `denied` | 该操作不在白名单；改策略需 `controlSocket.allowAdmin=true` |
 | 收到事件但审批没变化 | 决策要走控制通道回写；webhook 只负责通知 |
 
 ---
 
-## 5. 安全边界
+## 6. 安全边界
 
 1. **决策即权限**：能连上控制通道的本地进程 = 能批准本机写/删/执行。通道权限靠文件 ACL，不靠网络隔离。
-2. **webhook 只出站**：不引入任何入站端口；接收端建议绑 `127.0.0.1` 或 tailnet。
-3. **密钥**：`hooks.json` 必须 `600`；不要提交进仓库，不要放进同步盘。
-4. **fail closed**：控制通道不可用或你的服务不回决策时，`ask` 会在 600 秒后过期失败，不会默认放行。
+2. **默认拒绝**：控制通道只放行查单/批单/状态/活动/停进程；管理操作需显式开启；未知操作永久关闭。
+3. **webhook 只出站**：不引入任何入站端口；接收端建议绑 `127.0.0.1` 或 tailnet。
+4. **密钥**：`hooks.json` 必须 `600`；不要提交进仓库，不要放进同步盘。
+5. **fail closed**：控制通道不可用或你的服务不回决策时，`ask` 会在 600 秒后过期失败，不会默认放行。
