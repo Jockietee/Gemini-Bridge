@@ -23,13 +23,45 @@ import threading
 import time
 from pathlib import Path
 
-from . import native_host
+from . import hooks, native_host
 
 logger = logging.getLogger(__name__)
 
 SOCKET_NAME = "control.sock"
 MAX_REQUEST = native_host.MAX_REQUEST
 MAX_REPLY = native_host.MAX_REPLY
+
+# Operation policy for the control channel. Deny-by-default on purpose: every
+# operation added in a later release (for example session.ticket in 0.1.3)
+# stays closed to third-party local clients until it is listed here.
+DEFAULT_OPS = frozenset({
+    "dashboard.get",
+    "approvals.list",
+    "approvals.decide",
+    "activity.list",
+    "calls.stop",
+})
+ADMIN_OPS = frozenset({"policy.save", "projects.add", "path.reveal"})
+ALWAYS_DENIED = frozenset({"session.ticket", "session.mode"})
+
+
+def allowed_ops(directory):
+    """Operations this control channel currently accepts."""
+    try:
+        admin = bool(hooks.load_config(directory)["controlSocket"].get("allowAdmin"))
+    except hooks.HookError:
+        # A broken hooks.json must never widen access.
+        admin = False
+    return DEFAULT_OPS | (ADMIN_OPS if admin else frozenset())
+
+
+def _permitted(request, directory):
+    if not isinstance(request, dict):
+        return False
+    op = request.get("op")
+    if not isinstance(op, str) or op in ALWAYS_DENIED:
+        return False
+    return op in allowed_ops(directory)
 
 
 def socket_path(directory):
@@ -64,6 +96,11 @@ def handle_stream(read, write, directory):
             request = json.loads(message)
         except (ValueError, RecursionError):
             write(_encode(native_host.error("invalid_json", "Expected a JSON object.")))
+            continue
+        if not _permitted(request, directory):
+            op = request.get("op") if isinstance(request, dict) else None
+            logger.warning("control channel denied op %r", op)
+            write(_encode(native_host.error("denied", "Control channel does not allow this operation.")))
             continue
         write(_encode(native_host.dispatch(request, directory)))
 
@@ -158,19 +195,64 @@ def _handle_unix(connection, directory):
 # ----------------------------------------------------------------- Windows
 
 
+PIPE_REJECT_REMOTE_CLIENTS = 0x00000008
+
+
+def pipe_security_attributes():
+    """SECURITY_ATTRIBUTES whose DACL grants the current user only.
+
+    The control channel can approve commands and edit policies, so the pipe
+    must not inherit the default DACL (which may include other local groups).
+    Combined with PIPE_REJECT_REMOTE_CLIENTS this keeps approvals to the
+    interactive owner (review feedback 3).
+    """
+    import win32api
+    import win32con
+    import win32security
+
+    token = win32security.OpenProcessToken(
+        win32api.GetCurrentProcess(), win32security.TOKEN_QUERY
+    )
+    try:
+        sid = win32security.GetTokenInformation(token, win32security.TokenUser)[0]
+    finally:
+        token.Close()
+    dacl = win32security.ACL()
+    dacl.AddAccessAllowedAce(win32security.ACL_REVISION, win32con.GENERIC_ALL, sid)
+    descriptor = win32security.SECURITY_DESCRIPTOR()
+    descriptor.SetSecurityDescriptorDacl(True, dacl, False)
+    attributes = win32security.SECURITY_ATTRIBUTES()
+    attributes.SECURITY_DESCRIPTOR = descriptor
+    return attributes
+
+
 def _pipe_call(path, frame, timeout):
+    import pywintypes
     import win32file
     import win32pipe
 
-    handle = win32file.CreateFile(
-        path,
-        win32file.GENERIC_READ | win32file.GENERIC_WRITE,
-        0,
-        None,
-        win32file.OPEN_EXISTING,
-        0,
-        None,
-    )
+    # The server publishes one instance at a time, so a client that arrives in
+    # the tiny gap between two instances sees ERROR_PIPE_BUSY / FILE_NOT_FOUND.
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            handle = win32file.CreateFile(
+                path,
+                win32file.GENERIC_READ | win32file.GENERIC_WRITE,
+                0,
+                None,
+                win32file.OPEN_EXISTING,
+                0,
+                None,
+            )
+            break
+        except pywintypes.error as exc:
+            if exc.winerror not in (2, 231) or time.monotonic() >= deadline:
+                raise
+            try:
+                win32pipe.WaitNamedPipe(path, 100)
+            except pywintypes.error:
+                time.sleep(0.02)
     try:
         win32file.WriteFile(handle, frame)
         _, header = win32file.ReadFile(handle, 4)
@@ -182,21 +264,35 @@ def _pipe_call(path, frame, timeout):
 
 
 def _serve_pipe(directory, stop_event, path):
-    import pywintypes
-    import win32file
-    import win32pipe
+    try:
+        import pywintypes
+        import win32file
+        import win32pipe
+    except ImportError as exc:  # pragma: no cover - Windows only
+        raise RuntimeError(
+            "The Windows control channel requires pywin32 (pip install pywin32). "
+            "The browser native host keeps working without it."
+        ) from exc
 
+    attributes = pipe_security_attributes()
+    reject_remote = getattr(win32pipe, "PIPE_REJECT_REMOTE_CLIENTS", PIPE_REJECT_REMOTE_CLIENTS)
     logger.info("control pipe listening at %s", path)
     while not stop_event.is_set():
+        # PIPE_REJECT_REMOTE_CLIENTS belongs to dwPipeMode; putting it in
+        # dwOpenMode makes CreateNamedPipe fail with ERROR_INVALID_PARAMETER
+        # (verified on Windows 11 10.0.26300).
         pipe = win32pipe.CreateNamedPipe(
             path,
             win32pipe.PIPE_ACCESS_DUPLEX,
-            win32pipe.PIPE_TYPE_BYTE | win32pipe.PIPE_READMODE_BYTE | win32pipe.PIPE_WAIT,
+            win32pipe.PIPE_TYPE_BYTE
+            | win32pipe.PIPE_READMODE_BYTE
+            | win32pipe.PIPE_WAIT
+            | reject_remote,
             win32pipe.PIPE_UNLIMITED_INSTANCES,
             65536,
             65536,
             0,
-            None,
+            attributes,
         )
         try:
             win32pipe.ConnectNamedPipe(pipe, None)
