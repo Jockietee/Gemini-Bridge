@@ -7,6 +7,7 @@ import uuid
 from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 
+from . import hooks
 from .command_policy import command_approval, command_prefix, valid_prefixes
 
 MODES = {"allow", "ask", "deny"}
@@ -54,6 +55,13 @@ class Store:
                 CREATE TABLE IF NOT EXISTS handles(
                     id TEXT, kind TEXT, cid TEXT, project TEXT, permission TEXT, target TEXT,
                     PRIMARY KEY(id,kind));
+                CREATE TABLE IF NOT EXISTS hook_outbox(
+                    seq INTEGER PRIMARY KEY AUTOINCREMENT, created REAL, kind TEXT,
+                    aid TEXT, cid TEXT, project TEXT, action TEXT, status TEXT,
+                    summary TEXT, log TEXT, attempts INTEGER DEFAULT 0,
+                    next_at REAL DEFAULT 0, delivered INTEGER DEFAULT 0);
+                CREATE INDEX IF NOT EXISTS hook_outbox_pending
+                    ON hook_outbox(delivered, next_at);
             """)
 
     @contextmanager
@@ -189,12 +197,13 @@ class Store:
         ).fetchall():
             self.finish(db, row, "stale", "项目权限已更新，请重新发起请求。")
 
-    @staticmethod
-    def event(db, aid, cid, project, action, status, summary, log=None):
+    def event(self, db, aid, cid, project, action, status, summary, log=None):
         db.execute(
             "INSERT INTO activity(aid,cid,project,action,status,created,summary,log) VALUES (?,?,?,?,?,?,?,?)",
             (aid, cid, project, action, status, time.time(), summary, log),
         )
+        # Same transaction as the audit row: either both are written or neither is.
+        hooks.record(db, self.path.parent, aid, cid, project, action, status, summary, log)
 
     def finish(self, db, row, status, summary, result=None, log=None):
         db.execute(
