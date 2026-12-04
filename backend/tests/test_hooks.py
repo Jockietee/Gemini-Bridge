@@ -242,6 +242,61 @@ class ApprovalEventTests(HookTestCase):
         self.assertEqual(self.kinds()[-1], "approval.decided")
 
 
+class SessionPassthroughTests(HookTestCase):
+    """0.1.3 adds a display-only session label; the payload must carry it."""
+
+    def setUp(self):
+        super().setUp()
+        self.configure({"jsonl": {"enabled": True, "path": "hooks.jsonl"}})
+        self.link_connection()
+
+    def insert_approval(self, approval_id, snapshot):
+        with self.store.tx() as db:
+            db.execute(
+                "INSERT INTO approvals VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL)",
+                (
+                    approval_id, INSTANCE, CONNECTION, "demo", "write_file",
+                    json.dumps(["/tmp/a"]), "impact", "diff", json.dumps({"path": "/tmp/a"}),
+                    json.dumps(snapshot), 0, time.time(), time.time() + 600, "pending",
+                ),
+            )
+            self.store.event(db, approval_id, CONNECTION, "demo", "write_file", "pending", "x")
+
+    def last_event(self):
+        self.assertEqual(hooks.drain_once(self.directory)["delivered"], 1)
+        lines = (self.directory / "hooks.jsonl").read_text(encoding="utf-8").splitlines()
+        return json.loads(lines[-1])
+
+    def test_label_from_column(self):
+        # Row first, then simulate the 0.1.3 schema addition: the column wins
+        # over any label that happens to sit in the snapshot.
+        self.insert_approval("apr-s1", {"signature": [], "permissions": ["write"], "session": "ignored"})
+        with self.store.tx() as db:
+            db.execute("ALTER TABLE approvals ADD COLUMN session TEXT")
+            db.execute("UPDATE approvals SET session=? WHERE id=?", ("Gemini · A", "apr-s1"))
+        event = self.last_event()
+        self.assertEqual(event["data"]["session"], "Gemini · A")
+
+    def test_label_from_snapshot(self):
+        self.insert_approval(
+            "apr-s2",
+            {"signature": [], "permissions": ["write"], "sessionLabel": "Gemini · B"},
+        )
+        event = self.last_event()
+        self.assertEqual(event["data"]["sessionLabel"], "Gemini · B")
+
+    def test_credentials_are_never_forwarded(self):
+        self.insert_approval("apr-s3", {"signature": [], "permissions": ["write"]})
+        with self.store.tx() as db:
+            db.execute("ALTER TABLE approvals ADD COLUMN session_token TEXT")
+            db.execute(
+                "UPDATE approvals SET session_token=? WHERE id=?", ("secret-token-value", "apr-s3")
+            )
+        event = self.last_event()
+        self.assertNotIn("session_token", event["data"])
+        self.assertNotIn("secret-token-value", json.dumps(event))
+
+
 class KindMappingTests(unittest.TestCase):
     def test_kind_mapping(self):
         self.assertEqual(hooks.event_kind("run_command", "pending"), "approval.created")

@@ -92,8 +92,9 @@ Body：
 | `policy.saved` | 项目权限被修改（`allow_all` / `allow_similar` 也会先产生一条） |
 | `hook.test` | `gemini-bridge hooks test` 发出 |
 
-会话标识：会话级权限启用后，审批单会带一个可展示的会话标识。本通道按 `session / sessionId / sessionLabel`
-白名单"存在即透传"，用于区分同一项目下的并发会话；`session_token` 永不透传。
+会话标识：会话级权限启用后，审批单会带一个可展示的会话标识。本通道按
+`session / sessionId / sessionLabel / session_label / sessionName` 白名单透传：先看审批行上是否有对应列，
+没有则回退到 `snapshot` JSON；含 `token` / `secret` 字样的键永不透传。用于区分同一项目下的并发会话。
 
 ### 2.2 签名
 
