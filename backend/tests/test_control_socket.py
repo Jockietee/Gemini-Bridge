@@ -79,6 +79,8 @@ class UnixControlChannelTests(ControlChannelCase):
         self.assertTrue(control_socket.wait_ready(self.directory, timeout=5))
 
 
+# TODO(ci): these only run on Windows runners. A Linux-only pipeline skips the
+# whole named-pipe path, including the DACL assertions below.
 @unittest.skipIf(os.name != "nt", "Windows named pipe variant")
 class WindowsControlChannelTests(ControlChannelCase):
     def test_current_user_can_connect(self):

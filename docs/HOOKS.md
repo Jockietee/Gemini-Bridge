@@ -236,3 +236,21 @@ gemini-bridge hooks drain    # 立即投递，打印本次统计
 3. **webhook 只出站**：不引入任何入站端口；接收端建议绑 `127.0.0.1` 或 tailnet。
 4. **密钥**：`hooks.json` 必须 `600`；不要提交进仓库，不要放进同步盘。
 5. **fail closed**：控制通道不可用或你的服务不回决策时，`ask` 会在 600 秒后过期失败，不会默认放行。
+
+---
+
+## 7. 后续工作（TODO）
+
+代码里以 `TODO(0.1.3)` / `TODO(observability)` / `TODO(windows)` / `TODO(config)` / `TODO(perf)` / `TODO(ci)` 标注，
+统一列在这里，方便接手：
+
+| 项 | 说明 | 位置 |
+|---|---|---|
+| **0.1.3 会话字段定名** | 列名确定后写进 `SESSION_FIELDS`；若改走工具参数载体，需给 `_session_fields()` 加 args 分支 | `hooks.py` |
+| **会话类 op 复核** | 0.1.3 新增的会话操作默认全部拒绝；语义评审通过后才可加入白名单 | `control_socket.py` `DEFAULT_OPS` |
+| **Windows 跨用户/远程验证** | DACL 与 `PIPE_REJECT_REMOTE_CLIENTS` 已在单用户机验证构造正确，但反例需多用户主机/域环境 | `control_socket.py` `_serve_pipe` |
+| **管道并发实例** | 当前一次只挂一个实例，并发客户端靠 `ERROR_PIPE_BUSY` 重试；高并发需多实例 | `control_socket.py` `_serve_pipe` |
+| **配置错误可见化** | `hooks.json` 非法时目前静默关闭两条通道，应在启动时打日志 | `hooks.py` `sink_enabled` / `service.py` |
+| **清洗/投递参数可配置** | drain 间隔、prune 窗口、256 KiB 上限目前是常量 | `hooks.py` `_loop` / `_encode_event` |
+| **投递连接复用** | 每事件开一条只读连接做 payload 富化，量级大时可复用 | `hooks.py` `_deliver_one` |
+| **Windows CI** | 让命名管道用例在流水线真跑（当前 Linux 上跳过） | `tests/test_control_socket.py` |

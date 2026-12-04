@@ -34,6 +34,9 @@ MAX_REPLY = native_host.MAX_REPLY
 # Operation policy for the control channel. Deny-by-default on purpose: every
 # operation added in a later release (for example session.ticket in 0.1.3)
 # stays closed to third-party local clients until it is listed here.
+# TODO(0.1.3): re-review this list once session-level permissions land. New
+# session operations must stay out of DEFAULT_OPS/ADMIN_OPS until their
+# semantics are reviewed; deny-by-default is what keeps them closed.
 DEFAULT_OPS = frozenset({
     "dashboard.get",
     "approvals.list",
@@ -274,6 +277,13 @@ def _serve_pipe(directory, stop_event, path):
             "The browser native host keeps working without it."
         ) from exc
 
+    # TODO(windows): the server publishes one pipe instance at a time, so
+    # concurrent clients fall back to ERROR_PIPE_BUSY retries. Serve several
+    # instances (or a listener thread per instance) if a workbench ever needs
+    # parallel decisions.
+    # TODO(windows): cross-user and remote rejection are enforced by the DACL and
+    # PIPE_REJECT_REMOTE_CLIENTS but could not be exercised on a single-user box;
+    # verify on a multi-user host or a domain-joined machine.
     attributes = pipe_security_attributes()
     reject_remote = getattr(win32pipe, "PIPE_REJECT_REMOTE_CLIENTS", PIPE_REJECT_REMOTE_CLIENTS)
     logger.info("control pipe listening at %s", path)

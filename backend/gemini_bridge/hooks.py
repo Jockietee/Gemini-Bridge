@@ -132,6 +132,9 @@ def webhook_enabled(directory):
 
 
 def sink_enabled(directory):
+    # TODO(observability): an invalid hooks.json currently disables hooks
+    # silently. Surface it once at startup (service lifespan) instead of letting
+    # the owner wonder why nothing is delivered.
     try:
         config = load_config(directory)
     except HookError:
@@ -210,6 +213,11 @@ def verify(secret, body, signature):
 # sessions on the same project. The exact column name is owned by the core
 # release that introduces it, so passthrough is name-tolerant; anything that
 # looks like a credential is never forwarded.
+#
+# TODO(0.1.3): confirm the final column name with the core release and pin it
+# here. Until then the snapshot fallback in _session_fields() covers a label
+# carried inside snapshot JSON. If 0.1.3 delivers the label as a tool argument
+# instead of a column, add an args-parsing branch to _session_fields().
 SESSION_FIELDS = ("session", "sessionId", "sessionLabel", "session_label", "sessionName")
 
 
@@ -332,6 +340,9 @@ def _append_jsonl(path, event):
 
 
 def _deliver_one(row, config, directory, origin):
+    # TODO(perf): a batch of N events opens N read connections just for payload
+    # enrichment. Reuse one read connection per drain_once() call when the
+    # event volume justifies it.
     connection = sqlite3.connect(str(Path(directory) / "control.sqlite3"), timeout=5)
     connection.row_factory = sqlite3.Row
     try:
@@ -500,6 +511,8 @@ def status(directory):
 
 
 def _loop(directory, origin):
+    # TODO(config): drain interval and prune window are hardcoded; expose them in
+    # hooks.json if receivers ever need tighter latency or longer retention.
     next_prune = 0.0
     while not _worker_stop.wait(1.0):
         try:

@@ -185,6 +185,8 @@ def build_app(state, port, origin, *, power=False, plugins=None, nonce, auth_mod
     # Owner-supplied services are strictly opt-in: with no hooks.json nothing
     # below changes behaviour, and the approval flow stays byte-for-byte the same.
     control_stop = threading.Event()
+    # TODO(observability): log when hooks.json exists but fails validation; today
+    # the error is swallowed and the channels simply stay closed.
     control_enabled = hooks.socket_enabled(state)
 
     @contextlib.asynccontextmanager
