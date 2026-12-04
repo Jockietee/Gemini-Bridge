@@ -41,7 +41,7 @@ DECIDED_STATUS = {"approved", "denied", "expired", "cancelled", "stale"}
 DEFAULT_CONFIG = {
     "webhook": {"enabled": False, "url": "", "secret": "", "timeout": DEFAULT_TIMEOUT},
     "jsonl": {"enabled": False, "path": "hooks.jsonl"},
-    "controlSocket": {"enabled": False},
+    "controlSocket": {"enabled": False, "allowAdmin": False},
     "maxAttempts": DEFAULT_ATTEMPTS,
 }
 
@@ -255,6 +255,37 @@ def _post(url, body, secret, timeout):
         return response.status
 
 
+def _encode_event(event):
+    """Encode the event, degrading oversized payloads in documented tiers."""
+    def encode():
+        return json.dumps(event, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+    body = encode()
+    if len(body) <= MAX_BODY_BYTES:
+        return body
+    event["data"]["log"] = None
+    event["data"]["truncated"] = True
+    body = encode()
+    if len(body) <= MAX_BODY_BYTES:
+        return body
+    event["data"]["diff"] = None
+    body = encode()
+    if len(body) <= MAX_BODY_BYTES:
+        return body
+    keep = ("approvalId", "connectionId", "source", "projectId", "action", "status")
+    event["data"] = {key: event["data"].get(key) for key in keep}
+    event["data"]["truncated"] = True
+    body = encode()
+    if len(body) <= MAX_BODY_BYTES:
+        return body
+    event["data"] = {
+        "action": event["data"].get("action"),
+        "status": event["data"].get("status"),
+        "truncated": True,
+    }
+    return encode()
+
+
 def _append_jsonl(path, event):
     with open(path, "a", encoding="utf-8") as sink:
         sink.write(json.dumps(event, ensure_ascii=False) + "\n")
@@ -280,10 +311,7 @@ def _deliver_one(row, config, directory, origin):
         )
     finally:
         connection.close()
-    body = json.dumps(event, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-    if len(body) > MAX_BODY_BYTES:
-        event["data"]["log"] = None
-        body = json.dumps(event, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    body = _encode_event(event)
     webhook = config["webhook"]
     delivered = True
     if webhook.get("enabled"):
@@ -297,21 +325,43 @@ def _deliver_one(row, config, directory, origin):
     return delivered
 
 
+def _pending_rows(directory, limit):
+    """Read one batch through a short-lived connection: no write lock is taken."""
+    connection = sqlite3.connect(str(Path(directory) / "control.sqlite3"), timeout=5)
+    connection.row_factory = sqlite3.Row
+    try:
+        return connection.execute(
+            "SELECT * FROM hook_outbox WHERE delivered=0 AND next_at<=? ORDER BY seq LIMIT ?",
+            (time.time(), limit),
+        ).fetchall()
+    finally:
+        connection.close()
+
+
 def drain_once(directory, *, origin=None, limit=BATCH):
-    """Deliver pending outbox rows once. Returns {delivered, failed, dead}."""
+    """Deliver pending outbox rows once. Returns {delivered, failed, dead}.
+
+    Delivery and bookkeeping are deliberately separated: the batch is read
+    first, then each event is delivered *outside* any transaction and only its
+    own status row is written afterwards in autocommit mode. A slow receiver
+    therefore never holds the SQLite write lock (review feedback 2).
+    """
     directory = str(directory)
     config = load_config(directory)
     if not (config["webhook"].get("enabled") or config["jsonl"].get("enabled")):
         return {"delivered": 0, "failed": 0, "dead": 0}
     origin = origin or _context.get("origin")
-    connection = sqlite3.connect(str(Path(directory) / "control.sqlite3"), timeout=5)
-    connection.row_factory = sqlite3.Row
+    rows = _pending_rows(directory, limit)
     stats = {"delivered": 0, "failed": 0, "dead": 0}
+    if not rows:
+        return stats
+    # isolation_level=None: every UPDATE commits immediately, so the lock is
+    # held for microseconds instead of across the whole network round-trip.
+    connection = sqlite3.connect(
+        str(Path(directory) / "control.sqlite3"), timeout=5, isolation_level=None
+    )
+    connection.row_factory = sqlite3.Row
     try:
-        rows = connection.execute(
-            "SELECT * FROM hook_outbox WHERE delivered=0 AND next_at<=? ORDER BY seq LIMIT ?",
-            (time.time(), limit),
-        ).fetchall()
         for row in rows:
             try:
                 _deliver_one(row, config, directory, origin)
@@ -338,7 +388,6 @@ def drain_once(directory, *, origin=None, limit=BATCH):
                     (row["seq"],),
                 )
                 stats["delivered"] += 1
-        connection.commit()
     finally:
         connection.close()
     return stats

@@ -298,7 +298,13 @@ class Store:
             if decision in ("allow_all", "allow_similar"):
                 self.allow_all(db, row, instance, decision)
             elif state == "approved":
+                # Keep args/snapshot: run_approved() re-validates the policy against
+                # the stored snapshot before executing. finish() clears them later.
                 db.execute("UPDATE approvals SET status=? WHERE id=?", (state, aid))
+                self.event(
+                    db, aid, row["cid"], row["project"], row["action"], "approved",
+                    "已批准（仅本次）。",
+                )
             else:
                 self.finish(db, row, state, "请求已拒绝。" if state == "denied" else "请求已取消。")
             return self.item(db.execute(query, (aid,)).fetchone())
@@ -375,6 +381,12 @@ class Store:
         self.event(
             db, aid, cid, project, "policy.save", "succeeded",
             f"已将 {', '.join(changed)} 设为允许，版本 {revision}。",
+        )
+        # The approval itself must also be reported as decided, otherwise an
+        # external workbench keeps showing it as pending (review feedback 1).
+        self.event(
+            db, aid, cid, project, row["action"], "approved",
+            "已允许全部并更新项目策略。" if decision == "allow_all" else "已加入同类放行。",
         )
         self.stale_approvals(db, cid, project, keep=aid)
 
