@@ -162,7 +162,7 @@ def event_kind(action, status):
     return "tool.finished"
 
 
-def record(db, directory, aid, cid, project, action, status, summary, log=None):
+def record(db, directory, aid, cid, project, action, status, summary, log=None, *, session_path=None):
     """Append an outbox row inside the caller's transaction.
 
     Called from Store.event so nothing is ever delivered that was not also
@@ -173,7 +173,8 @@ def record(db, directory, aid, cid, project, action, status, summary, log=None):
     try:
         db.execute(
             "INSERT INTO hook_outbox(created,kind,aid,cid,project,action,status,summary,log,"
-            "attempts,next_at,delivered) VALUES (?,?,?,?,?,?,?,?,?,0,0,0)",
+            "session_path) VALUES (?,?,?,?,?,?,?,?,?,"
+            "COALESCE((SELECT session_path FROM approvals WHERE id=? AND cid=?),?))",
             (
                 time.time(),
                 event_kind(action, status),
@@ -184,6 +185,9 @@ def record(db, directory, aid, cid, project, action, status, summary, log=None):
                 status,
                 summary,
                 (log or "")[:MAX_LOG_CHARS] or None,
+                aid,
+                cid,
+                session_path,
             ),
         )
     except sqlite3.Error:
@@ -209,50 +213,6 @@ def verify(secret, body, signature):
     return hmac.compare_digest(expected, signature.strip())
 
 
-# Display-only session identity, e.g. "Gemini · A" for one of two concurrent
-# sessions on the same project. The exact column name is owned by the core
-# release that introduces it, so passthrough is name-tolerant; anything that
-# looks like a credential is never forwarded.
-#
-# TODO(0.1.3): confirm the final column name with the core release and pin it
-# here. Until then the snapshot fallback in _session_fields() covers a label
-# carried inside snapshot JSON. If 0.1.3 delivers the label as a tool argument
-# instead of a column, add an args-parsing branch to _session_fields().
-SESSION_FIELDS = ("session", "sessionId", "sessionLabel", "session_label", "sessionName")
-
-
-def _session_fields(approval):
-    """Copy a display-only session label out of the approval, if it has one.
-
-    Looks at real columns first (a row that grew a session column) and then at
-    the stored snapshot JSON, so this keeps working whichever carrier the core
-    release picks. Token-like fields are filtered out defensively.
-    """
-    try:
-        columns = set(approval.keys())
-    except AttributeError:  # pragma: no cover - sqlite3.Row always has keys()
-        columns = set()
-    found = {}
-    for name in SESSION_FIELDS:
-        if name in columns and approval[name] is not None:
-            found[name] = approval[name]
-    if not found and approval["snapshot"]:
-        try:
-            snapshot = json.loads(approval["snapshot"])
-        except (TypeError, ValueError):
-            snapshot = None
-        if isinstance(snapshot, dict):
-            for name in SESSION_FIELDS:
-                value = snapshot.get(name)
-                if value is not None:
-                    found[name] = value
-    return {
-        name: str(value)[:200]
-        for name, value in found.items()
-        if "token" not in name.lower() and "secret" not in name.lower()
-    }
-
-
 def build_event(row, *, origin=None, label=None, approval=None):
     data = {
         "approvalId": row["aid"],
@@ -264,6 +224,8 @@ def build_event(row, *, origin=None, label=None, approval=None):
         "summary": row["summary"],
         "log": row["log"],
     }
+    if row["session_path"] is not None:
+        data["session"] = row["session_path"]
     if approval is not None:
         try:
             data["targets"] = json.loads(approval["targets"]) if approval["targets"] else []
@@ -277,7 +239,6 @@ def build_event(row, *, origin=None, label=None, approval=None):
                 data["command"] = json.loads(approval["args"]).get("command")
             except ValueError:
                 pass
-        data.update(_session_fields(approval))
     return {
         "v": 1,
         "seq": int(row["seq"]),
@@ -320,8 +281,8 @@ def _encode_event(event):
     body = encode()
     if len(body) <= MAX_BODY_BYTES:
         return body
-    keep = ("approvalId", "connectionId", "source", "projectId", "action", "status")
-    event["data"] = {key: event["data"].get(key) for key in keep}
+    keep = {"approvalId", "connectionId", "source", "projectId", "action", "status", "session"}
+    event["data"] = {key: value for key, value in event["data"].items() if key in keep}
     event["data"]["truncated"] = True
     body = encode()
     if len(body) <= MAX_BODY_BYTES:

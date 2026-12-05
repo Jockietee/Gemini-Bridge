@@ -31,12 +31,8 @@ SOCKET_NAME = "control.sock"
 MAX_REQUEST = native_host.MAX_REQUEST
 MAX_REPLY = native_host.MAX_REPLY
 
-# Operation policy for the control channel. Deny-by-default on purpose: every
-# operation added in a later release (for example session.ticket in 0.1.3)
-# stays closed to third-party local clients until it is listed here.
-# TODO(0.1.3): re-review this list once session-level permissions land. New
-# session operations must stay out of DEFAULT_OPS/ADMIN_OPS until their
-# semantics are reviewed; deny-by-default is what keeps them closed.
+# Local automation may read session metadata through dashboard.get.
+# Ticket issuance and session permission changes stay on the native host.
 DEFAULT_OPS = frozenset({
     "dashboard.get",
     "approvals.list",

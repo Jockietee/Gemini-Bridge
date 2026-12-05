@@ -187,7 +187,9 @@ class HookDeliveryTests(HookTestCase):
         huge = "x" * (1024 * 1024)
         with self.store.tx() as db:
             db.execute(
-                "INSERT INTO approvals VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL)",
+                """INSERT INTO approvals
+                (id,instance,cid,project,action,targets,impact,diff,args,snapshot,revision,
+                 created,expires,status) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     "apr-big", INSTANCE, CONNECTION, "demo", "write_file",
                     json.dumps(["/tmp/big"]), "impact", huge, json.dumps({"path": "/tmp/big"}),
@@ -243,58 +245,35 @@ class ApprovalEventTests(HookTestCase):
 
 
 class SessionPassthroughTests(HookTestCase):
-    """0.1.3 adds a display-only session label; the payload must carry it."""
-
-    def setUp(self):
-        super().setUp()
+    def test_legacy_outbox_and_approval_snapshot_do_not_expose_ticket(self):
         self.configure({"jsonl": {"enabled": True, "path": "hooks.jsonl"}})
-        self.link_connection()
-
-    def insert_approval(self, approval_id, snapshot):
+        approval = self.enqueue()
+        ticket = "legacy-ticket"
         with self.store.tx() as db:
             db.execute(
-                "INSERT INTO approvals VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL)",
-                (
-                    approval_id, INSTANCE, CONNECTION, "demo", "write_file",
-                    json.dumps(["/tmp/a"]), "impact", "diff", json.dumps({"path": "/tmp/a"}),
-                    json.dumps(snapshot), 0, time.time(), time.time() + 600, "pending",
-                ),
+                "UPDATE approvals SET snapshot=? WHERE id=?",
+                (json.dumps({"session": {"token": ticket, "revision": 1}}), approval),
             )
-            self.store.event(db, approval_id, CONNECTION, "demo", "write_file", "pending", "x")
+            for table in ("approvals", "hook_outbox", "local_job_controls"):
+                db.execute(f"ALTER TABLE {table} DROP COLUMN session_path")
 
-    def last_event(self):
+        self.store = Store(self.directory / "control.sqlite3")
         self.assertEqual(hooks.drain_once(self.directory)["delivered"], 1)
-        lines = (self.directory / "hooks.jsonl").read_text(encoding="utf-8").splitlines()
-        return json.loads(lines[-1])
+        line = (self.directory / "hooks.jsonl").read_text(encoding="utf-8")
+        self.assertNotIn("session", json.loads(line)["data"])
+        self.assertNotIn(ticket, line)
 
-    def test_label_from_column(self):
-        # Row first, then simulate the 0.1.3 schema addition: the column wins
-        # over any label that happens to sit in the snapshot.
-        self.insert_approval("apr-s1", {"signature": [], "permissions": ["write"], "session": "ignored"})
+    def test_background_completion_carries_session_without_approval(self):
+        self.configure({"jsonl": {"enabled": True, "path": "hooks.jsonl"}})
         with self.store.tx() as db:
-            db.execute("ALTER TABLE approvals ADD COLUMN session TEXT")
-            db.execute("UPDATE approvals SET session=? WHERE id=?", ("Gemini · A", "apr-s1"))
-        event = self.last_event()
-        self.assertEqual(event["data"]["session"], "Gemini · A")
+            call = self.store.start_tool_call(db, INSTANCE, "demo", "run_command")
+        self.store.bind_local_job(INSTANCE, call, None, CONNECTION, session_path="/app/A")
+        self.store.finish_tool_call(INSTANCE, call, "succeeded", background=True)
 
-    def test_label_from_snapshot(self):
-        self.insert_approval(
-            "apr-s2",
-            {"signature": [], "permissions": ["write"], "sessionLabel": "Gemini · B"},
-        )
-        event = self.last_event()
-        self.assertEqual(event["data"]["sessionLabel"], "Gemini · B")
-
-    def test_credentials_are_never_forwarded(self):
-        self.insert_approval("apr-s3", {"signature": [], "permissions": ["write"]})
-        with self.store.tx() as db:
-            db.execute("ALTER TABLE approvals ADD COLUMN session_token TEXT")
-            db.execute(
-                "UPDATE approvals SET session_token=? WHERE id=?", ("secret-token-value", "apr-s3")
-            )
-        event = self.last_event()
-        self.assertNotIn("session_token", event["data"])
-        self.assertNotIn("secret-token-value", json.dumps(event))
+        self.assertEqual(hooks.drain_once(self.directory)["delivered"], 1)
+        event = json.loads((self.directory / "hooks.jsonl").read_text(encoding="utf-8"))
+        self.assertEqual(event["kind"], "tool.finished")
+        self.assertEqual(event["data"]["session"], "/app/A")
 
 
 class KindMappingTests(unittest.TestCase):

@@ -77,7 +77,7 @@ Body：
     "expiresAt": "2026-12-05T01:12:03+00:00",
     "diff": null,
     "command": "echo hello",
-    "session": "可展示的会话标识（会话级权限启用时存在，不含 session_token）"
+    "session": "/app/1a2b3c4d"
   }
 }
 ```
@@ -92,9 +92,10 @@ Body：
 | `policy.saved` | 项目权限被修改（`allow_all` / `allow_similar` 也会先产生一条） |
 | `hook.test` | `gemini-bridge hooks test` 发出 |
 
-会话标识：会话级权限启用后，审批单会带一个可展示的会话标识。本通道按
-`session / sessionId / sessionLabel / session_label / sessionName` 白名单透传：先看审批行上是否有对应列，
-没有则回退到 `snapshot` JSON；含 `token` / `secret` 字样的键永不透传。用于区分同一项目下的并发会话。
+`data.session` 是事件对应的已验证会话路径，例如 `/app/1a2b3c4d`，可与
+`connectionId` 一起区分同一项目下的并发会话。审批事件沿用创建审批时的路径，
+所以审批结束后延迟投递仍能关联。直接执行的工具事件也会携带调用的会话路径。
+没有已登记会话或旧事件未记录路径时省略该字段。会话凭证 `session_token` 不会被用作会话标识。
 
 ### 2.2 签名
 
@@ -125,7 +126,7 @@ X-GB-Signature = "sha256=" + hex(HMAC-SHA256(secret, raw_body_bytes))
 1. 原样投递（上限 256 KiB）；
 2. 清空 `log`；
 3. 清空 `diff`；
-4. 只保留 `approvalId / connectionId / source / projectId / action / status`。
+4. 只保留 `approvalId / connectionId / source / projectId / action / status`，有会话时也保留 `session`。
 
 ---
 
@@ -241,13 +242,11 @@ gemini-bridge hooks drain    # 立即投递，打印本次统计
 
 ## 7. 后续工作（TODO）
 
-代码里以 `TODO(0.1.3)` / `TODO(observability)` / `TODO(windows)` / `TODO(config)` / `TODO(perf)` / `TODO(ci)` 标注，
+代码里以 `TODO(observability)` / `TODO(windows)` / `TODO(config)` / `TODO(perf)` / `TODO(ci)` 标注，
 统一列在这里，方便接手：
 
 | 项 | 说明 | 位置 |
 |---|---|---|
-| **0.1.3 会话字段定名** | 列名确定后写进 `SESSION_FIELDS`；若改走工具参数载体，需给 `_session_fields()` 加 args 分支 | `hooks.py` |
-| **会话类 op 复核** | 0.1.3 新增的会话操作默认全部拒绝；语义评审通过后才可加入白名单 | `control_socket.py` `DEFAULT_OPS` |
 | **Windows 跨用户/远程验证** | DACL 与 `PIPE_REJECT_REMOTE_CLIENTS` 已在单用户机验证构造正确，但反例需多用户主机/域环境 | `control_socket.py` `_serve_pipe` |
 | **管道并发实例** | 当前一次只挂一个实例，并发客户端靠 `ERROR_PIPE_BUSY` 重试；高并发需多实例 | `control_socket.py` `_serve_pipe` |
 | **配置错误可见化** | `hooks.json` 非法时目前静默关闭两条通道，应在启动时打日志 | `hooks.py` `sink_enabled` / `service.py` |

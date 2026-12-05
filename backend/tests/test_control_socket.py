@@ -66,6 +66,7 @@ class UnixControlChannelTests(ControlChannelCase):
         self.assertNotEqual(reply["error"]["code"], "denied")
 
     def test_session_ops_always_denied(self):
+        self.configure({"controlSocket": {"enabled": True, "allowAdmin": True}})
         for op in ("session.ticket", "session.mode"):
             self.assertDenied(self.call(op=op))
 
